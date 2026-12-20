@@ -56,7 +56,7 @@ def test_split_covers_every_key_once_in_group_order() -> None:
         assert_single_group(c)
     merged = {k: v for c in chunks for k, v in c.items()}
     assert merged == body
-    assert [list(c)[0] for c in chunks] == [
+    assert [next(iter(c)) for c in chunks] == [
         "name", "tools", "yield", "ingredients", "instructions",
         "hints", "workStatus", "recipeMetadata", "image",
     ]
