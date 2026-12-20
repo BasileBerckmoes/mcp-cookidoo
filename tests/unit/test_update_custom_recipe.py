@@ -1,7 +1,7 @@
 """Unit tests for CookidooService.update_custom_recipe.
 
 Monkey-patches `_authed_request` so we can assert (a) it PATCHes the
-`/created-recipes/{locale}/{id}` URL, (b) the body is exactly what
+`/created-recipes/{locale}/{id}` URL, (b) the merged body of the per-group PATCHes is exactly what
 `_build_recipe_payload` produces for the same input, and (c) 4xx responses
 raise. Integration coverage lives in tests/integration/.
 """
@@ -64,7 +64,7 @@ async def test_patches_correct_url_and_body() -> None:
     async def fake_authed_request(self, method, url, *, json_body=None, accept="application/json"):
         captured["method"] = method
         captured["url"] = url
-        captured["json_body"] = json_body
+        captured.setdefault("json_body", {}).update(json_body)  # merge split PATCHes
         return 200, "{}"
 
     svc = _service_with_fake_client()
@@ -104,7 +104,7 @@ async def test_does_not_send_image_hints_or_cook_time_fields() -> None:
     captured: dict[str, Any] = {}
 
     async def fake_authed_request(self, method, url, *, json_body=None, accept="application/json"):
-        captured["json_body"] = json_body
+        captured.setdefault("json_body", {}).update(json_body)  # merge split PATCHes
         return 200, "{}"
 
     svc = _service_with_fake_client()
@@ -126,7 +126,7 @@ async def test_sends_hints_when_recipe_carries_them() -> None:
     captured: dict[str, Any] = {}
 
     async def fake_authed_request(self, method, url, *, json_body=None, accept="application/json"):
-        captured["json_body"] = json_body
+        captured.setdefault("json_body", {}).update(json_body)  # merge split PATCHes
         return 200, "{}"
 
     svc = _service_with_fake_client()
@@ -145,7 +145,7 @@ async def test_empty_hints_list_clears_hints() -> None:
     captured: dict[str, Any] = {}
 
     async def fake_authed_request(self, method, url, *, json_body=None, accept="application/json"):
-        captured["json_body"] = json_body
+        captured.setdefault("json_body", {}).update(json_body)  # merge split PATCHes
         return 200, "{}"
 
     svc = _service_with_fake_client()
