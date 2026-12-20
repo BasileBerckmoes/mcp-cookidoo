@@ -474,6 +474,65 @@ def _step_to_instruction(step, ingredients: list[str]) -> dict:
     return build_instruction(normalize_action_step(step.text), ingredients)
 
 
+# Since ~2026-12-08 the created-recipes PATCH endpoint rejects any body that
+# mixes field groups (400 "Sorry, er is een probleem opgetreden"). Each group
+# below may go in one PATCH; every other field goes alone. Order matters for
+# readability of partial failures, not for the backend. See
+# ~/agent/cookidoo/probe-2026-12-20.md on claude-vm.
+PATCH_FIELD_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("name",),
+    ("tools",),
+    ("yield", "prepTime", "cookTime", "totalTime"),
+    ("ingredients",),
+    ("instructions",),
+    ("hints",),
+    ("workStatus",),
+    ("recipeMetadata",),
+    ("image", "isImageOwnedByUser"),
+)
+
+# Backend rate limit is ~20 updates/minute; a 429 says "retry in N seconds".
+_PATCH_MAX_RETRIES = 3
+_RETRY_IN_RE = re.compile(r"retry in (\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+
+
+def split_patch_body(body: dict) -> list[dict]:
+    """Split a PATCH body into single-group bodies, in PATCH_FIELD_GROUPS order.
+
+    Keys that belong to no known group are sent alone, after the known groups,
+    so a new field never gets mixed into another group.
+    """
+    chunks: list[dict] = []
+    seen: set[str] = set()
+    for group in PATCH_FIELD_GROUPS:
+        chunk = {k: body[k] for k in group if k in body}
+        seen.update(group)
+        if chunk:
+            chunks.append(chunk)
+    for k, v in body.items():
+        if k not in seen:
+            chunks.append({k: v})
+    return chunks
+
+
+def _retry_after_seconds(text: str, default: float = 5.0) -> float:
+    m = _RETRY_IN_RE.search(text or "")
+    return float(m.group(1)) if m else default
+
+
+class PatchGroupError(Exception):
+    """One group of a split PATCH failed; earlier groups were already applied."""
+
+    def __init__(self, failed: list[str], applied: list[list[str]], status: int, text: str):
+        self.failed = failed
+        self.applied = applied
+        self.status = status
+        super().__init__(
+            f"Failed to update recipe: PATCH of {failed} failed. Status: {status}, Error: {text[:300]}. "
+            f"Already applied: {applied or 'nothing'}"
+        )
+
+
 def _build_recipe_payload(
     *,
     name: str,
@@ -845,6 +904,24 @@ class CookidooService:
             status, text = await _send()
         return status, text
 
+    async def _patch_in_groups(self, url: str, body: dict) -> None:
+        """PATCH ``body`` to ``url`` one field group at a time.
+
+        Honours the backend's 429 "retry in N seconds" up to
+        ``_PATCH_MAX_RETRIES`` times per group. Raises :class:`PatchGroupError`
+        naming the failed group and the groups already applied.
+        """
+        applied: list[list[str]] = []
+        for chunk in split_patch_body(body):
+            for attempt in range(_PATCH_MAX_RETRIES + 1):
+                status, text = await self._authed_request("PATCH", url, json_body=chunk)
+                if status != 429 or attempt == _PATCH_MAX_RETRIES:
+                    break
+                await asyncio.sleep(_retry_after_seconds(text))
+            if status not in (200, 204):
+                raise PatchGroupError(list(chunk), applied, status, text)
+            applied.append(list(chunk))
+
     async def create_custom_recipe(
         self,
         name: str,
@@ -913,13 +990,7 @@ class CookidooService:
             await asyncio.sleep(5)
 
             try:
-                status, text = await self._authed_request(
-                    "PATCH", update_url, json_body=update_data
-                )
-                if status not in (200, 204):
-                    raise Exception(
-                        f"Failed to update recipe. Status: {status}, Error: {text}"
-                    )
+                await self._patch_in_groups(update_url, update_data)
             except Exception:
                 # Rollback: the POST created an empty recipe; delete it so no zombie remains.
                 try:
@@ -997,9 +1068,7 @@ class CookidooService:
         summary["dry_run"] = dry_run
         if dry_run or not patch:
             return summary
-        status, text = await self._authed_request("PATCH", url, json_body=patch)
-        if status not in (200, 204):
-            raise Exception(f"Failed to update recipe. Status: {status}, Error: {text[:300]}")
+        await self._patch_in_groups(url, patch)
         return summary
 
     def _custom_recipe_url(self, recipe_id: str) -> str:
@@ -1058,11 +1127,7 @@ class CookidooService:
         if recipe.hints is None:
             body.pop("hints", None)
 
-        status, text = await self._authed_request("PATCH", url, json_body=body)
-        if status not in (200, 204):
-            raise Exception(
-                f"Failed to update recipe. Status: {status}, Error: {text}"
-            )
+        await self._patch_in_groups(url, body)
 
     async def rename_custom_recipe(self, recipe_id: str, new_name: str) -> None:
         """Rename a custom recipe with a single partial PATCH.

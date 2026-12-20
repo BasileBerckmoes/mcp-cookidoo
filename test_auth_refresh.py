@@ -26,6 +26,7 @@ from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cookidoo_api.exceptions import CookidooAuthException
+from cookidoo_service import PATCH_FIELD_GROUPS
 
 
 def _mock_response(status: int, text: Optional[str] = None, json_data=None):
@@ -238,11 +239,11 @@ class TestServiceLevelReactiveRetry(unittest.IsolatedAsyncioTestCase):
 
     async def test_create_recipe_post_401_refreshes_and_retries(self):
         """Even the POST step (recipe creation) refreshes on 401."""
-        # Sequence: POST 401, POST retry 200, PATCH 200
+        # Sequence: POST 401, POST retry 200, then one PATCH 204 per field group
         post_unauth = _mock_response(401, text="unauthorized")
         post_ok = _mock_response(200, json_data={"recipeId": "r99"})
-        patch_ok = _mock_response(204, text="")
-        svc, api = self._build_service_with_session([post_unauth, post_ok, patch_ok])
+        patches_ok = [_mock_response(204, text="") for _ in PATCH_FIELD_GROUPS]
+        svc, api = self._build_service_with_session([post_unauth, post_ok, *patches_ok])
 
         # Skip the 5-second wait between POST and PATCH
         with patch("cookidoo_service.asyncio.sleep", new=AsyncMock()):
@@ -258,14 +259,14 @@ class TestServiceLevelReactiveRetry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recipe_id, "r99")
         # one refresh on the POST 401
         api.refresh_token.assert_awaited_once()
-        self.assertEqual(api._session.request.call_count, 3)
+        self.assertEqual(api._session.request.call_count, 2 + len(PATCH_FIELD_GROUPS))
 
     async def test_create_recipe_patch_401_refreshes_and_retries(self):
-        """If only the PATCH gets 401 (token expired during 5s sleep), refresh+retry the PATCH."""
+        """If only the first PATCH gets 401 (token expired during 5s sleep), refresh+retry it."""
         post_ok = _mock_response(200, json_data={"recipeId": "r99"})
         patch_unauth = _mock_response(401, text="unauthorized")
-        patch_ok = _mock_response(204, text="")
-        svc, api = self._build_service_with_session([post_ok, patch_unauth, patch_ok])
+        patches_ok = [_mock_response(204, text="") for _ in PATCH_FIELD_GROUPS]
+        svc, api = self._build_service_with_session([post_ok, patch_unauth, *patches_ok])
 
         with patch("cookidoo_service.asyncio.sleep", new=AsyncMock()):
             recipe_id = await svc.create_custom_recipe(
@@ -279,7 +280,7 @@ class TestServiceLevelReactiveRetry(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(recipe_id, "r99")
         api.refresh_token.assert_awaited_once()
-        self.assertEqual(api._session.request.call_count, 3)
+        self.assertEqual(api._session.request.call_count, 2 + len(PATCH_FIELD_GROUPS))
 
 
 class TestDeleteRecipeRefreshesOnLibraryAuthException(unittest.IsolatedAsyncioTestCase):
